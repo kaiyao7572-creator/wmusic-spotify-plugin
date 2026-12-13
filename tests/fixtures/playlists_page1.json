@@ -1,0 +1,26 @@
+{
+  "items": [
+    {
+      "id": "37i9dQZF1DXcBWIGoYBM5M",
+      "name": "Today's Top Hits",
+      "tracks": { "total": 50 }
+    },
+    {
+      "id": "5v5ETK9WFXAnGkJ1Xtq3ZD",
+      "name": "Late night",
+      "tracks": { "total": 12 }
+    },
+    {
+      "id": null,
+      "name": "Broken",
+      "tracks": { "total": 1 }
+    },
+    {
+      "id": "3cEYpjA9oz9GiPac4AsH4n",
+      "name": "   ",
+      "tracks": { "total": 2 }
+    }
+  ],
+  "next": "https://api.spotify.com/v1/me/playlists?offset=50&limit=50",
+  "total": 3
+}

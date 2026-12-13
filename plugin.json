@@ -1,0 +1,16 @@
+{
+  "id": "spotify-import",
+  "name": "Spotify import",
+  "version": "1.1.0",
+  "api_version": "1.0.0",
+  "author": "Kai",
+  "description": "Import your own Spotify playlists and liked songs into wmusic. Read-only metadata, your own Spotify developer app, no client secret.",
+  "abilities": ["library"],
+  "capabilities": {
+    "http_domains": ["accounts.spotify.com", "api.spotify.com"],
+    "storage": true,
+    "tools": [],
+    "open_browser": false,
+    "oauth_loopback": { "port": 43821 }
+  }
+}

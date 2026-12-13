@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "added_at": "2024-01-01T00:00:00Z",
+      "track": {
+        "name": "First",
+        "duration_ms": 1000
+      }
+    }
+  ],
+  "next": "https://api.spotify.com/v1/me/tracks?offset=1&limit=1",
+  "total": 128
+}

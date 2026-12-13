@@ -1,0 +1,60 @@
+{
+  "items": [
+    {
+      "track": {
+        "name": "One More Time",
+        "duration_ms": 320357,
+        "album": { "name": "Discovery" },
+        "artists": [{ "name": "Daft Punk" }],
+        "is_local": false,
+        "type": "track"
+      }
+    },
+    { "track": null },
+    {
+      "track": {
+        "name": "Podcast Ep",
+        "duration_ms": 1800000,
+        "type": "episode",
+        "show": { "name": "Show" }
+      }
+    },
+    {
+      "track": {
+        "name": "Local File",
+        "duration_ms": 1000,
+        "album": { "name": "x" },
+        "artists": [{ "name": "y" }],
+        "is_local": true,
+        "type": "track"
+      }
+    },
+    {
+      "track": {
+        "name": "   ",
+        "duration_ms": 1,
+        "artists": []
+      }
+    },
+    {
+      "track": {
+        "name": "Two Artists",
+        "duration_ms": 0,
+        "album": null,
+        "artists": [{ "name": "A" }, { "name": "" }, { "name": "B" }],
+        "is_local": false,
+        "type": "track"
+      }
+    },
+    {
+      "track": {
+        "name": "No Type",
+        "duration_ms": 42,
+        "album": { "name": "" },
+        "artists": [{ "name": "C" }]
+      }
+    }
+  ],
+  "next": "https://api.spotify.com/v1/playlists/5v5ETK9WFXAnGkJ1Xtq3ZD/tracks?offset=100&limit=100&fields=items(track(name,duration_ms,album(name),artists(name),is_local,type)),next,total",
+  "total": 2
+}

@@ -1,0 +1,4 @@
+/target
+/dist/stage
+.DS_Store
+/dist/*.wmplug
