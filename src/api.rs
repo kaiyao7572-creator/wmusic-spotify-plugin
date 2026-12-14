@@ -1,18 +1,35 @@
-//! The Spotify client: login, token refresh, lists and track pages.
+//! The Spotify client: two ways in, one set of exports.
 //!
-//! All state is in the host's key/value store (one `client_id`, one `session`),
-//! so every export call can start from scratch. No client secret is ever read
-//! or written; PKCE replaces it.
+//! * **Quick** (default): the host's `web_login` window yields the `sp_dc`
+//!   cookie, [`webtoken`] mints a web-player token from it, and [`graphql`]
+//!   reads the library the way the web player does. Unofficial, no developer
+//!   app, and it can stop working when Spotify changes something.
+//! * **Official**: Authorization Code + PKCE with the listener's own developer
+//!   app, reading `api.spotify.com/v1`. The setup card falls back to this when
+//!   quick sign-in is marked broken.
+//!
+//! All state is in the host's key/value store, so every export call can start
+//! from scratch. No client secret is ever read or written.
 
+use crate::graphql;
 use crate::host::{http_date_to_unix, Host, HttpRequest, HttpResponse, Method};
 use crate::parse;
 use crate::pkce;
 use crate::url;
+use crate::webtoken;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const CLIENT_ID_KEY: &str = "client_id";
 pub const SESSION_KEY: &str = "session";
+/// The quick-mode token (separate from the PKCE `session`, so switching ways
+/// never clobbers the other one).
+pub const WEB_SESSION_KEY: &str = "web_session";
+/// The `sp_dc` cookie, used to mint a new web token without another window.
+pub const SP_DC_KEY: &str = "sp_dc";
+/// `1` when Spotify refused the web sign-in for a reason that is not the
+/// user's; `library_setup` then offers the official card.
+pub const QUICK_BROKEN_KEY: &str = "quick_broken";
 
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const API: &str = "https://api.spotify.com/v1";
@@ -32,6 +49,15 @@ pub const SETUP_HELP: &str = concat!(
     "Your Client ID stays on this computer. No password or secret is needed.",
 );
 pub const DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
+
+pub const QUICK_TITLE: &str = "Sign in with Spotify";
+pub const QUICK_HELP: &str = concat!(
+    "1. Press Log in and sign in with your normal Spotify account in the small window.\n",
+    "2. Close the window when Spotify says you are signed in; your playlists appear next.\n",
+    "This uses Spotify's web-player sign-in, which is not an official Spotify integration and may stop working at any time. If it does, connect with your own free developer app instead.",
+);
+/// Prepended to the Client-ID card's help after Spotify refused the web sign-in.
+pub const BROKEN_PREFIX: &str = "Quick sign-in isn't working right now (Spotify changed something). You can still connect with your own free developer app:";
 
 pub type ApiError = String;
 pub type Result<T> = std::result::Result<T, ApiError>;
@@ -76,6 +102,24 @@ impl Session {
             expires_at,
             user: None,
         })
+    }
+}
+
+/// A quick-mode token. It has no refresh token: `sp_dc` in storage is what
+/// mints the next one, and `expires_at` comes from the token reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSession {
+    pub access_token: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+impl WebSession {
+    pub fn expired(&self, now: i64, skew: i64) -> bool {
+        self.expires_at
+            .is_some_and(|at| now.saturating_add(skew) >= at)
     }
 }
 
@@ -133,10 +177,66 @@ impl<H: Host> Client<H> {
             .ok_or_else(|| "login_required: sign in to Spotify first".to_string())
     }
 
+    // ---- quick-mode state ------------------------------------------------
+
+    fn quick_broken(&mut self) -> Result<bool> {
+        Ok(self.get(QUICK_BROKEN_KEY)?.as_deref() == Some("1"))
+    }
+
+    /// Remember that Spotify refused the web sign-in in a way this plugin
+    /// cannot fix. Never a silent failure: the log line says why, and the
+    /// setup card stops offering quick mode.
+    fn set_quick_broken(&mut self, why: &str) {
+        self.host
+            .log(&format!("spotify-import: quick sign-in disabled: {why}"));
+        let _ = self.host.storage_put(QUICK_BROKEN_KEY, "1");
+    }
+
+    fn clear_quick_broken(&mut self) {
+        let _ = self.host.storage_remove(QUICK_BROKEN_KEY);
+    }
+
+    fn load_web_session(&mut self) -> Result<Option<WebSession>> {
+        let Some(raw) = self.get(WEB_SESSION_KEY)? else {
+            return Ok(None);
+        };
+        let session: WebSession = serde_json::from_str(&raw)
+            .map_err(|error| format!("stored Spotify web session is unreadable: {error}"))?;
+        Ok((!session.access_token.is_empty()).then_some(session))
+    }
+
+    fn save_web_session(&mut self, session: &WebSession) -> Result<()> {
+        let raw = serde_json::to_string(session)
+            .map_err(|error| format!("could not encode the Spotify web session: {error}"))?;
+        self.host.storage_put(WEB_SESSION_KEY, &raw)
+    }
+
+    fn clear_web_session(&mut self) {
+        let _ = self.host.storage_remove(WEB_SESSION_KEY);
+    }
+
+    fn sp_dc(&mut self) -> Result<Option<String>> {
+        Ok(self.get(SP_DC_KEY)?.filter(|value| !value.is_empty()))
+    }
+
+    /// The quick session to use, unless Spotify has been marked as changed in
+    /// a way that disables quick mode.
+    fn quick(&mut self) -> Result<Option<WebSession>> {
+        if self.quick_broken()? {
+            return Ok(None);
+        }
+        self.load_web_session()
+    }
+
     // ---- exports -----------------------------------------------------------
 
     /// No network: the host's UI can call this on every page.
     pub fn logged_in(&mut self) -> Result<Value> {
+        if !self.quick_broken()? {
+            if let Some(session) = self.load_web_session()? {
+                return Ok(json!({ "logged_in": true, "user": session.user }));
+            }
+        }
         let session = self.load_session()?;
         Ok(json!({
             "logged_in": session.is_some(),
@@ -144,13 +244,32 @@ impl<H: Host> Client<H> {
         }))
     }
 
-    /// No network: the host's setup card asks this before login.
+    /// No network: the host's setup card asks this before login. Quick mode
+    /// needs no card at all while it is healthy; once Spotify refuses it, the
+    /// card is the existing Client-ID one, with the fallback reason on top.
     pub fn setup(&mut self) -> Result<Value> {
+        if self.quick_broken()? {
+            let help = format!("{BROKEN_PREFIX}\n{SETUP_HELP}");
+            return self.client_setup(&help);
+        }
+        Ok(json!({
+            "ready": true,
+            "title": QUICK_TITLE,
+            "help": QUICK_HELP,
+            "link": Value::Null,
+            "copy": [],
+            "fields": [],
+        }))
+    }
+
+    /// The official path's card: one Client ID field, the redirect URI to copy
+    /// and the dashboard link.
+    fn client_setup(&mut self, help: &str) -> Result<Value> {
         let ready = matches!(self.client_id()?, Some(id) if pkce::valid_client_id(&id));
         Ok(json!({
             "ready": ready,
             "title": SETUP_TITLE,
-            "help": SETUP_HELP,
+            "help": help,
             "link": { "label": "Open Spotify developer dashboard", "url": DASHBOARD_URL },
             "copy": [{ "label": "Redirect URI", "value": url::REDIRECT_URI }],
             "fields": [{
@@ -189,11 +308,86 @@ impl<H: Host> Client<H> {
     }
 
     pub fn logout(&mut self) -> Result<Value> {
+        self.clear_web_session();
         self.clear_session();
+        // Quick mode's cookie is a session too: signing out must end it.
+        let _ = self.host.storage_remove(SP_DC_KEY);
+        // Signing out is also a fresh start: the next import may try the
+        // quick window again, which is how a later success clears the flag.
+        self.clear_quick_broken();
         Ok(json!({ "ok": true }))
     }
 
     pub fn login(&mut self) -> Result<Value> {
+        if self.quick_broken()? {
+            return self.login_official();
+        }
+        self.login_quick()
+    }
+
+    /// Sign in the way the web player does: one window, one cookie, one token.
+    /// A refusal that means Spotify changed the flow stores `quick_broken` and
+    /// returns the official card's `needs_` message, which makes the host
+    /// reopen setup instead of showing a dead-end toast.
+    fn login_quick(&mut self) -> Result<Value> {
+        let cookies = self
+            .host
+            .web_login()
+            .map_err(|error| friendly_web_login(&error))?;
+        let sp_dc = cookies
+            .get(webtoken::COOKIE)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or("login failed: the sign-in window returned no Spotify session cookie")?;
+        self.host.storage_put(SP_DC_KEY, &sp_dc)?;
+
+        let session = match webtoken::mint(&mut self.host, &sp_dc)? {
+            webtoken::Mint::Token {
+                access,
+                expires_at,
+                user,
+            } => WebSession {
+                access_token: access,
+                expires_at,
+                user,
+            },
+            webtoken::Mint::Broken(why) => {
+                self.set_quick_broken(&why);
+                return Err(NEEDS_CLIENT_ID.to_string());
+            }
+            webtoken::Mint::Later(why) => return Err(format!("login failed: {why}")),
+        };
+
+        // Prove the token actually reads this account before saying "signed
+        // in": a rotated query hash or a closed door is caught here, with the
+        // fallback card already in place.
+        match graphql::query(
+            &mut self.host,
+            &session.access_token,
+            "fetchLibraryTracks",
+            webtoken::WEB_API.liked,
+            json!({ "offset": 0, "limit": 1 }),
+        ) {
+            Ok(_) => {}
+            Err(graphql::Error::Auth(why)) | Err(graphql::Error::Changed(why)) => {
+                self.set_quick_broken(&why);
+                return Err(NEEDS_CLIENT_ID.to_string());
+            }
+            Err(graphql::Error::Later(why)) => self
+                .host
+                .log(&format!("spotify-import: library probe skipped: {why}")),
+        }
+
+        self.save_web_session(&session)?;
+        self.clear_quick_broken();
+        let user = session
+            .user
+            .clone()
+            .unwrap_or_else(|| "Spotify user".to_string());
+        Ok(json!({ "ok": true, "user": user }))
+    }
+
+    fn login_official(&mut self) -> Result<Value> {
         let client_id = self
             .client_id()?
             .ok_or_else(|| NEEDS_CLIENT_ID.to_string())?;
@@ -239,6 +433,13 @@ impl<H: Host> Client<H> {
     }
 
     pub fn lists(&mut self) -> Result<Value> {
+        if let Some(session) = self.quick()? {
+            return self.lists_quick(session);
+        }
+        self.lists_official()
+    }
+
+    fn lists_official(&mut self) -> Result<Value> {
         let mut session = self.session()?;
         let liked = self.authorized(&format!("{API}/me/tracks?limit=1"), &mut session)?;
         let total = parse::liked_total(&liked);
@@ -266,6 +467,13 @@ impl<H: Host> Client<H> {
     }
 
     pub fn tracks(&mut self, list_id: &str, cursor: Option<&str>) -> Result<Value> {
+        if let Some(session) = self.quick()? {
+            return self.tracks_quick(session, list_id, cursor);
+        }
+        self.tracks_official(list_id, cursor)
+    }
+
+    fn tracks_official(&mut self, list_id: &str, cursor: Option<&str>) -> Result<Value> {
         if list_id.is_empty() {
             return Err("missing list id".into());
         }
@@ -294,6 +502,203 @@ impl<H: Host> Client<H> {
             "entries": entries,
             "next": parse::next_url(&page),
         }))
+    }
+
+    // ---- quick mode: the same shapes, read through the web player --------
+
+    /// Liked Songs first, then every playlist. Counts come from the liked
+    /// page's total; the library query does not select a per-playlist count,
+    /// so those are 0 ("unknown" in the host's words) rather than a guess.
+    fn lists_quick(&mut self, mut session: WebSession) -> Result<Value> {
+        let liked = self.web_query(
+            &mut session,
+            "fetchLibraryTracks",
+            webtoken::WEB_API.liked,
+            json!({ "offset": 0, "limit": 1 }),
+        )?;
+        let total = graphql::liked_total(&liked.json);
+        let mut lists = vec![json!({
+            "id": "liked",
+            "name": "Liked Songs",
+            "count": total,
+            "kind": "liked",
+        })];
+        let mut offset = 0u64;
+        for _ in 0..MAX_PLAYLIST_PAGES {
+            let page = self.web_query(
+                &mut session,
+                "libraryV3",
+                webtoken::WEB_API.library,
+                json!({
+                    "offset": offset,
+                    "limit": 50,
+                    "filters": [],
+                    "order": Value::Null,
+                    "textFilter": Value::Null,
+                    "features": [],
+                    "flatten": false,
+                    "includeFoldersWhenFlattening": true,
+                }),
+            )?;
+            let (playlists, more) = graphql::playlists(&page.json);
+            for playlist in playlists {
+                lists.push(json!({
+                    "id": playlist.id,
+                    "name": playlist.name,
+                    "count": playlist.count,
+                    "kind": "playlist",
+                }));
+            }
+            if !more {
+                break;
+            }
+            offset += 50;
+        }
+        Ok(json!({ "lists": lists }))
+    }
+
+    fn tracks_quick(
+        &mut self,
+        mut session: WebSession,
+        list_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
+        if list_id.is_empty() {
+            return Err("missing list id".into());
+        }
+        let offset = match cursor {
+            Some(cursor) if !cursor.is_empty() => parse_offset(cursor)?,
+            _ => 0,
+        };
+        let (entries, total, limit) = if list_id == "liked" {
+            let reply = self.web_query(
+                &mut session,
+                "fetchLibraryTracks",
+                webtoken::WEB_API.liked,
+                json!({ "offset": offset, "limit": 50 }),
+            )?;
+            (
+                graphql::liked_entries(&reply.json),
+                graphql::liked_total(&reply.json),
+                50,
+            )
+        } else {
+            if !parse::valid_playlist_id(list_id) {
+                return Err("invalid_playlist_id".into());
+            }
+            let reply = self.web_query(
+                &mut session,
+                "fetchPlaylist",
+                webtoken::WEB_API.playlist,
+                json!({
+                    "uri": format!("spotify:playlist:{list_id}"),
+                    "offset": offset,
+                    "limit": 100,
+                    "enableWatchFeedEntrypoint": false,
+                }),
+            )?;
+            (
+                graphql::playlist_entries(&reply.json),
+                graphql::playlist_total(&reply.json),
+                100,
+            )
+        };
+        // A page that came back empty ends the walk, so a wrong total cannot
+        // spin the host for a hundred pages.
+        let next = if !entries.is_empty() && offset.saturating_add(limit) < total {
+            Some((offset + limit).to_string())
+        } else {
+            None
+        };
+        let entries: Vec<Value> = entries.iter().map(parse::Entry::to_json).collect();
+        Ok(json!({ "entries": entries, "next": next }))
+    }
+
+    /// One quick-mode query with the two refresh rules the brief asks for: a
+    /// 401 mints a new token from `sp_dc` once and retries; a response whose
+    /// `Date` says the token is about to expire refreshes it before the next
+    /// call. Anything else is reported with enough detail to say whether the
+    /// flow changed or Spotify is just busy.
+    fn web_query(
+        &mut self,
+        session: &mut WebSession,
+        name: &str,
+        hash: &str,
+        variables: Value,
+    ) -> Result<graphql::Reply> {
+        let reply = match graphql::query(
+            &mut self.host,
+            &session.access_token,
+            name,
+            hash,
+            variables.clone(),
+        ) {
+            Ok(reply) => reply,
+            Err(graphql::Error::Auth(_)) => {
+                let fresh = self.remint(session)?;
+                *session = fresh;
+                match graphql::query(&mut self.host, &session.access_token, name, hash, variables)
+                {
+                    Ok(reply) => reply,
+                    Err(graphql::Error::Auth(why)) => {
+                        self.clear_web_session();
+                        return Err(format!("login_required: {why}"));
+                    }
+                    Err(other) => return Err(self.web_error(other)),
+                }
+            }
+            Err(other) => return Err(self.web_error(other)),
+        };
+        if let Some(now) = reply.date {
+            if session.expires_at.is_some() && session.expired(now, 60) {
+                if let Ok(fresh) = self.remint(session) {
+                    *session = fresh;
+                }
+            }
+        }
+        Ok(reply)
+    }
+
+    /// A new web token from the stored `sp_dc`, no window needed.
+    fn remint(&mut self, session: &WebSession) -> Result<WebSession> {
+        let sp_dc = self
+            .sp_dc()?
+            .ok_or_else(|| "login_required: sign in to Spotify again".to_string())?;
+        match webtoken::mint(&mut self.host, &sp_dc)? {
+            webtoken::Mint::Token {
+                access,
+                expires_at,
+                user,
+            } => {
+                let fresh = WebSession {
+                    access_token: access,
+                    expires_at,
+                    user: user.or_else(|| session.user.clone()),
+                };
+                self.save_web_session(&fresh)?;
+                Ok(fresh)
+            }
+            webtoken::Mint::Broken(why) => {
+                self.set_quick_broken(&why);
+                Err(NEEDS_CLIENT_ID.to_string())
+            }
+            webtoken::Mint::Later(why) => Err(format!(
+                "login_required: could not refresh the Spotify token: {why}"
+            )),
+        }
+    }
+
+    fn web_error(&mut self, error: graphql::Error) -> String {
+        match error {
+            graphql::Error::Auth(why) => format!("login_required: {why}"),
+            graphql::Error::Changed(why) => {
+                self.set_quick_broken(&why);
+                format!(
+                    "Spotify changed its web sign-in ({why}); reopen the import to use the official connection"
+                )
+            }
+            graphql::Error::Later(why) => why,
+        }
     }
 
     // ---- HTTP --------------------------------------------------------------
@@ -444,6 +849,32 @@ impl<H: Host> Client<H> {
     }
 }
 
+/// A cursor from `library_tracks` is the page offset this plugin handed out,
+/// so only digits are accepted.
+fn parse_offset(cursor: &str) -> Result<u64> {
+    if cursor.len() > 9 || !cursor.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid_cursor: expected a page offset".into());
+    }
+    cursor
+        .parse::<u64>()
+        .map_err(|_| "invalid_cursor: expected a page offset".into())
+}
+
+/// The host door's message ("web_login: cancelled: ...") as something worth
+/// reading in a toast.
+fn friendly_web_login(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("cancelled") {
+        "login cancelled: the sign-in window was closed".to_string()
+    } else if lower.contains("timeout") {
+        "login timed out: the sign-in window was open too long, try again".to_string()
+    } else if lower.contains("unavailable") {
+        "login unavailable: wmusic could not open the sign-in window".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
 /// A short, single-line copy of an error body for the host's UI. Never a token:
 /// Spotify's error bodies carry none.
 fn snippet(body: &str) -> String {
@@ -467,6 +898,7 @@ mod tests {
         storage: BTreeMap<String, String>,
         random: VecDeque<String>,
         query: BTreeMap<String, String>,
+        cookies: BTreeMap<String, String>,
         requests: Vec<HttpRequest>,
         loopback_urls: Vec<String>,
         logs: Vec<String>,
@@ -503,6 +935,13 @@ mod tests {
         fn oauth_loopback(&mut self, url: &str) -> Result<BTreeMap<String, String>> {
             self.loopback_urls.push(url.to_string());
             Ok(self.query.clone())
+        }
+
+        fn web_login(&mut self) -> Result<BTreeMap<String, String>> {
+            if self.cookies.is_empty() {
+                return Err("web_login: unavailable: no sign-in window".into());
+            }
+            Ok(self.cookies.clone())
         }
 
         fn log(&mut self, message: &str) {
@@ -551,6 +990,22 @@ mod tests {
     fn with_client(host: &mut FakeHost) {
         host.storage
             .insert(CLIENT_ID_KEY.to_string(), CLIENT.to_string());
+        // Most tests exercise the official path; quick mode has its own.
+        official(host);
+    }
+
+    fn official(host: &mut FakeHost) {
+        host.storage
+            .insert(QUICK_BROKEN_KEY.to_string(), "1".to_string());
+    }
+
+    fn web_session(access: &str, expires_at: Option<i64>) -> String {
+        serde_json::to_string(&WebSession {
+            access_token: access.to_string(),
+            expires_at,
+            user: Some("Kai".to_string()),
+        })
+        .unwrap()
     }
 
     fn empty_playlists() -> HttpResponse {
@@ -609,7 +1064,9 @@ mod tests {
 
     #[test]
     fn login_without_client_id_gives_the_setup_message() {
-        let mut client = Client::new(FakeHost::default());
+        let mut host = FakeHost::default();
+        official(&mut host);
+        let mut client = Client::new(host);
         assert_eq!(client.login().unwrap_err(), NEEDS_CLIENT_ID);
         assert!(client.host.requests.is_empty());
     }
@@ -953,13 +1410,16 @@ mod tests {
 
     #[test]
     fn setup_card_is_complete_and_not_ready_before_a_client_id() {
-        let mut client = Client::new(FakeHost::default());
+        let mut host = FakeHost::default();
+        official(&mut host);
+        let mut client = Client::new(host);
         let setup = client.setup().unwrap();
 
         assert_eq!(setup["ready"], json!(false));
         assert_eq!(setup["title"], SETUP_TITLE);
         let help = setup["help"].as_str().unwrap();
-        assert!(help.starts_with("1. "), "{help}");
+        assert!(help.starts_with(BROKEN_PREFIX), "{help}");
+        assert!(help.contains("\n1. Create a free app"), "{help}");
         assert!(help.contains("\n2. ") && help.contains("\n3. "), "{help}");
         assert!(help.contains("Web API"), "{help}");
         assert!(help.contains("redirect URI"), "{help}");
@@ -997,7 +1457,9 @@ mod tests {
 
     #[test]
     fn configure_stores_the_client_id_and_setup_becomes_ready() {
-        let mut client = Client::new(FakeHost::default());
+        let mut host = FakeHost::default();
+        official(&mut host);
+        let mut client = Client::new(host);
         let reply = client
             .configure(&json!({ "client_id": "0123456789ABCDEF0123456789ABCDEF" }))
             .unwrap();
@@ -1017,7 +1479,9 @@ mod tests {
 
     #[test]
     fn configure_refuses_a_bad_client_id_and_stays_unready() {
-        let mut client = Client::new(FakeHost::default());
+        let mut host = FakeHost::default();
+        official(&mut host);
+        let mut client = Client::new(host);
         for bad in [
             json!({ "client_id": "too-short" }),
             json!({ "client_id": 7 }),
@@ -1100,5 +1564,317 @@ mod tests {
         assert!(!text.contains('\n'));
         assert!(text.chars().count() <= 240);
         assert_eq!(snippet("  \n "), "(empty body)");
+    }
+
+    // ---- quick mode -------------------------------------------------------
+
+    const TOKEN_REPLY: &str = r#"{"accessToken":"BQWEB","accessTokenExpirationTimestampMs":1797208949526,"isAnonymous":false}"#;
+
+    fn quick_host(replies: Vec<HttpResponse>) -> FakeHost {
+        let mut host = FakeHost {
+            replies: replies.into(),
+            ..Default::default()
+        };
+        host.cookies.insert("sp_dc".into(), "COOKIE".into());
+        host
+    }
+
+    #[test]
+    fn quick_setup_needs_no_card_and_never_touches_the_network() {
+        let mut client = Client::new(FakeHost::default());
+        let setup = client.setup().unwrap();
+        assert_eq!(setup["ready"], json!(true));
+        assert_eq!(setup["title"], QUICK_TITLE);
+        assert_eq!(setup["link"], Value::Null);
+        assert_eq!(setup["fields"], json!([]));
+        assert_eq!(setup["copy"], json!([]));
+        let help = setup["help"].as_str().unwrap();
+        assert!(help.starts_with("1. Press Log in"), "{help}");
+        assert!(help.contains("not an official Spotify integration"), "{help}");
+        assert!(help.is_ascii(), "the default font is ASCII only: {help}");
+        assert!(client.host.requests.is_empty());
+    }
+
+    #[test]
+    fn quick_login_stores_the_cookie_token_and_proves_the_account() {
+        let mut client = Client::new(quick_host(vec![
+            reply(200, r#"{"serverTime":1797206734}"#),
+            dated(200, TOKEN_REPLY, DATE),
+            reply(
+                200,
+                r#"{"data":{"me":{"library":{"tracks":{"items":[],"totalCount":0}}}}}"#,
+            ),
+        ]));
+
+        assert_eq!(
+            client.login().unwrap(),
+            json!({ "ok": true, "user": "Spotify user" })
+        );
+        assert_eq!(client.host.storage[SP_DC_KEY], "COOKIE");
+        let stored: WebSession =
+            serde_json::from_str(&client.host.storage[WEB_SESSION_KEY]).unwrap();
+        assert_eq!(stored.access_token, "BQWEB");
+        assert_eq!(stored.expires_at, Some(1_797_208_949));
+        assert!(!client.host.storage.contains_key(QUICK_BROKEN_KEY));
+        assert_eq!(
+            client.logged_in().unwrap(),
+            json!({ "logged_in": true, "user": null }),
+            "the token reply carries no display name"
+        );
+
+        let token_request = &client.host.requests[1];
+        assert!(token_request.url.starts_with("https://open.spotify.com/api/token"));
+        assert_eq!(token_request.headers[0].1, "sp_dc=COOKIE");
+        let probe = &client.host.requests[2];
+        assert_eq!(probe.url, webtoken::QUERY);
+        assert_eq!(probe.headers[0].1, "Bearer BQWEB");
+        assert!(probe.body.as_deref().unwrap().contains("fetchLibraryTracks"));
+    }
+
+    #[test]
+    fn a_refused_quick_login_stores_the_fallback_and_shows_the_official_card() {
+        let mut client = Client::new(quick_host(vec![
+            reply(200, r#"{"serverTime":1797206734}"#),
+            reply(400, r#"{"totpVerExpired":"error"}"#),
+        ]));
+        assert_eq!(client.login().unwrap_err(), NEEDS_CLIENT_ID);
+        assert_eq!(client.host.storage[QUICK_BROKEN_KEY], "1");
+        assert!(
+            client.host.logs.iter().any(|line| line.contains("version")),
+            "logs: {:?}",
+            client.host.logs
+        );
+
+        let setup = client.setup().unwrap();
+        assert_eq!(setup["ready"], json!(false));
+        assert_eq!(setup["title"], SETUP_TITLE);
+        let help = setup["help"].as_str().unwrap();
+        assert!(help.starts_with(BROKEN_PREFIX), "{help}");
+        assert!(help.contains("\n1. Create a free app"), "{help}");
+        assert_eq!(setup["link"]["url"], DASHBOARD_URL);
+        assert_eq!(setup["fields"].as_array().unwrap().len(), 1);
+
+        // With a Client ID saved, the same card is ready and login takes the
+        // official path instead of opening a window again.
+        client
+            .configure(&json!({ "client_id": CLIENT }))
+            .unwrap();
+        assert_eq!(client.setup().unwrap()["ready"], json!(true));
+        client.host.random = ["ab".repeat(32), "cd".repeat(16)].into();
+        let before = client.host.requests.len();
+        let error = client.login().unwrap_err();
+        assert!(error.contains("state mismatch"), "{error}");
+        assert!(
+            client.host.requests[before..]
+                .iter()
+                .all(|request| !request.url.starts_with(TOKEN_REPLY_URL_HINT)),
+            "no web token is minted on the official path"
+        );
+    }
+
+    #[test]
+    fn a_later_quick_login_clears_the_fallback_flag() {
+        let mut host = FakeHost::default();
+        host.storage
+            .insert(QUICK_BROKEN_KEY.to_string(), "1".to_string());
+        host.cookies.insert("sp_dc".into(), "COOKIE".into());
+        host.replies = vec![
+            reply(200, r#"{"serverTime":1797206734}"#),
+            dated(200, TOKEN_REPLY, DATE),
+            reply(200, r#"{"data":{"me":{"library":{"tracks":{"items":[],"totalCount":0}}}}}"#),
+        ]
+        .into();
+        let mut client = Client::new(host);
+
+        // Logging out is the fresh start that lets quick mode be tried again.
+        client.logout().unwrap();
+        assert!(!client.host.storage.contains_key(QUICK_BROKEN_KEY));
+        client.login().unwrap();
+        assert!(!client.host.storage.contains_key(QUICK_BROKEN_KEY));
+        assert_eq!(client.setup().unwrap()["ready"], json!(true));
+        assert_eq!(client.setup().unwrap()["title"], QUICK_TITLE);
+    }
+
+    #[test]
+    fn a_cancelled_window_is_the_users_choice_not_a_broken_flow() {
+        let mut client = Client::new(FakeHost::default());
+        let error = client.login().unwrap_err();
+        assert!(error.contains("could not open the sign-in window"), "{error}");
+        assert!(!client.host.storage.contains_key(QUICK_BROKEN_KEY));
+        assert!(client.host.requests.is_empty());
+        assert!(friendly_web_login("web_login: cancelled: closed").contains("cancelled"));
+        assert!(friendly_web_login("web_login: timeout: 300 s").contains("timed out"));
+    }
+
+    #[test]
+    fn a_401_mints_a_new_web_token_from_the_cookie_once() {
+        let mut host = FakeHost {
+            replies: [
+                reply(401, ""),
+                reply(200, r#"{"serverTime":1797206734}"#),
+                dated(200, TOKEN_REPLY, DATE),
+                reply(
+                    200,
+                    include_str!("../tests/fixtures/graphql_liked.json"),
+                ),
+                reply(
+                    200,
+                    r#"{"data":{"me":{"libraryV3":{"items":[{"item":{"__typename":"PlaylistResponseWrapper","data":{"__typename":"Playlist","uri":"spotify:playlist:5v5ETK9WFXAnGkJ1Xtq3ZD","name":"Late night"}}}],"totalCount":1,"pagingInfo":{"offset":0,"limit":50}}}}}"#,
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        host.storage
+            .insert(WEB_SESSION_KEY.into(), web_session("OLD", Some(1_900_000_000)));
+        host.storage.insert(SP_DC_KEY.into(), "COOKIE".into());
+        let mut client = Client::new(host);
+
+        let lists = client.lists().unwrap()["lists"].clone();
+        assert_eq!(lists[0]["id"], "liked");
+        assert_eq!(lists[0]["count"], 128);
+        assert_eq!(lists[1]["name"], "Late night");
+
+        assert!(client.host.requests[2].url.starts_with(TOKEN_REPLY_URL_HINT));
+        assert_eq!(
+            client.host.requests[3].headers[0].1, "Bearer BQWEB",
+            "the retried query carries the refreshed token"
+        );
+        let stored: WebSession =
+            serde_json::from_str(&client.host.storage[WEB_SESSION_KEY]).unwrap();
+        assert_eq!(stored.access_token, "BQWEB");
+        assert_eq!(stored.user.as_deref(), Some("Kai"), "the name survives a refresh");
+    }
+
+    const TOKEN_REPLY_URL_HINT: &str = "https://open.spotify.com/api/token";
+
+    #[test]
+    fn quick_lists_are_liked_first_with_paged_playlists() {
+        let mut host = FakeHost {
+            replies: [
+                reply(200, include_str!("../tests/fixtures/graphql_liked.json")),
+                reply(200, include_str!("../tests/fixtures/graphql_library.json")),
+                reply(
+                    200,
+                    r#"{"data":{"me":{"libraryV3":{"items":[],"totalCount":60,"pagingInfo":{"offset":50,"limit":50}}}}}"#,
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        host.storage
+            .insert(WEB_SESSION_KEY.into(), web_session("BQWEB", Some(1_900_000_000)));
+        host.storage.insert(SP_DC_KEY.into(), "COOKIE".into());
+        let mut client = Client::new(host);
+
+        let lists = client.lists().unwrap()["lists"].clone();
+        assert_eq!(lists[0]["id"], "liked");
+        assert_eq!(lists[0]["count"], 128);
+        assert_eq!(lists[1]["id"], "5v5ETK9WFXAnGkJ1Xtq3ZD");
+        assert_eq!(lists[1]["name"], "Late night");
+        assert_eq!(lists[1]["kind"], "playlist");
+        assert_eq!(lists[1]["count"], 0, "the library query has no track count");
+        assert_eq!(lists[2]["name"], "Focus", "the name is trimmed");
+        assert_eq!(lists.as_array().unwrap().len(), 3, "liked + two playlists");
+
+        let body = client.host.requests[2].body.as_deref().unwrap();
+        assert!(body.contains("libraryV3"));
+        assert!(
+            body.contains("\"offset\":50"),
+            "the second library page follows the first: {body}"
+        );
+    }
+
+    #[test]
+    fn quick_pages_carry_an_offset_cursor_and_stop_at_the_end() {
+        let mut host = FakeHost {
+            replies: [
+                reply(200, include_str!("../tests/fixtures/graphql_liked.json")),
+                reply(
+                    200,
+                    r#"{"data":{"me":{"library":{"tracks":{"items":[],"totalCount":128}}}}}"#,
+                ),
+                reply(200, include_str!("../tests/fixtures/graphql_playlist.json")),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        host.storage
+            .insert(WEB_SESSION_KEY.into(), web_session("BQWEB", Some(1_900_000_000)));
+        host.storage.insert(SP_DC_KEY.into(), "COOKIE".into());
+        let mut client = Client::new(host);
+
+        let page = client.tracks("liked", None).unwrap();
+        assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(page["next"], json!("50"));
+        let body = client.host.requests[0].body.as_deref().unwrap();
+        assert!(body.contains("fetchLibraryTracks"));
+        assert!(body.contains("\"offset\":0"));
+
+        let last = client.tracks("liked", Some("50")).unwrap();
+        assert_eq!(last["entries"], json!([]));
+        assert_eq!(last["next"], Value::Null, "an empty page ends the walk");
+        let body = client.host.requests[1].body.as_deref().unwrap();
+        assert!(body.contains("\"offset\":50"));
+
+        let playlist = client.tracks("5v5ETK9WFXAnGkJ1Xtq3ZD", None).unwrap();
+        assert_eq!(playlist["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(playlist["next"], Value::Null, "0 + 100 is not below 50");
+        let body = client.host.requests[2].body.as_deref().unwrap();
+        assert!(body.contains("spotify:playlist:5v5ETK9WFXAnGkJ1Xtq3ZD"));
+        assert!(body.contains("enableWatchFeedEntrypoint"));
+
+        let error = client.tracks("liked", Some("../50")).unwrap_err();
+        assert!(error.contains("invalid_cursor"), "{error}");
+        let error = client.tracks("../me", None).unwrap_err();
+        assert_eq!(error, "invalid_playlist_id");
+    }
+
+    #[test]
+    fn logout_clears_the_quick_cookie_session_and_flag() {
+        let mut host = FakeHost::default();
+        host.storage
+            .insert(WEB_SESSION_KEY.into(), web_session("BQWEB", None));
+        host.storage.insert(SP_DC_KEY.into(), "COOKIE".into());
+        host.storage
+            .insert(QUICK_BROKEN_KEY.into(), "1".into());
+        host.storage
+            .insert(SESSION_KEY.into(), session("A", "R", None));
+        let mut client = Client::new(host);
+
+        assert_eq!(client.logout().unwrap(), json!({ "ok": true }));
+        assert!(!client.host.storage.contains_key(WEB_SESSION_KEY));
+        assert!(!client.host.storage.contains_key(SP_DC_KEY));
+        assert!(!client.host.storage.contains_key(QUICK_BROKEN_KEY));
+        assert!(!client.host.storage.contains_key(SESSION_KEY));
+        assert_eq!(
+            client.logged_in().unwrap(),
+            json!({ "logged_in": false, "user": null })
+        );
+    }
+
+    #[test]
+    fn a_broken_quick_flag_makes_lists_wait_for_a_sign_in() {
+        let mut host = FakeHost::default();
+        official(&mut host);
+        host.storage
+            .insert(WEB_SESSION_KEY.into(), web_session("BQWEB", None));
+        let mut client = Client::new(host);
+        let error = client.lists().unwrap_err();
+        assert!(error.contains("login_required"), "{error}");
+        assert!(
+            client.host.requests.is_empty(),
+            "a stale web session is never used once quick mode is off"
+        );
+    }
+
+    #[test]
+    fn cursors_are_plain_page_offsets() {
+        assert_eq!(parse_offset("0"), Ok(0));
+        assert_eq!(parse_offset("150"), Ok(150));
+        assert!(parse_offset("").is_err());
+        assert!(parse_offset("-1").is_err());
+        assert!(parse_offset("1e3").is_err());
+        assert!(parse_offset("1234567890").is_err());
     }
 }

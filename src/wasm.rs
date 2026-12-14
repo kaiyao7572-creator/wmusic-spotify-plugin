@@ -17,6 +17,7 @@ extern "ExtismHost" {
     fn storage_remove(input: String) -> String;
     fn random_bytes(input: String) -> String;
     fn oauth_loopback(input: String) -> String;
+    fn web_login(input: String) -> String;
     fn log(input: String);
 }
 
@@ -164,6 +165,28 @@ impl Host for WasmHost {
         Ok(query
             .iter()
             .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+            .collect())
+    }
+
+    fn web_login(&mut self) -> Result<BTreeMap<String, String>, String> {
+        let reply = value_of(
+            "web_login",
+            call(
+                unsafe { web_login(json!({}).to_string()) },
+                "web_login",
+            )?,
+        )?;
+        let cookies = reply
+            .get("cookies")
+            .and_then(Value::as_object)
+            .ok_or("web_login reply had no cookies")?;
+        Ok(cookies
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .as_str()
+                    .map(|value| (name.clone(), value.to_string()))
+            })
             .collect())
     }
 

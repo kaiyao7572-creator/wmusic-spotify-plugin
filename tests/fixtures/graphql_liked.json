@@ -1,0 +1,53 @@
+{
+  "data": {
+    "me": {
+      "library": {
+        "tracks": {
+          "items": [
+            {
+              "addedAt": { "isoString": "2026-01-01T00:00:00Z" },
+              "track": {
+                "_uri": "spotify:track:3n3Ppam7vgaVa1iaRUc9Lp",
+                "data": {
+                  "__typename": "Track",
+                  "name": "One More Time",
+                  "artists": {
+                    "items": [
+                      {
+                        "profile": { "name": "Daft Punk" },
+                        "uri": "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi"
+                      }
+                    ]
+                  },
+                  "albumOfTrack": { "name": "Discovery" },
+                  "duration": { "totalMilliseconds": 320357 },
+                  "mediaType": "AUDIO"
+                }
+              }
+            },
+            {
+              "track": {
+                "data": { "__typename": "Episode", "name": "Podcast Ep" }
+              }
+            },
+            {
+              "track": {
+                "data": {
+                  "__typename": "Track",
+                  "name": "Two Artists",
+                  "artists": {
+                    "items": [{ "profile": { "name": "A" } }, { "profile": { "name": "B" } }]
+                  },
+                  "albumOfTrack": null,
+                  "duration": { "totalMilliseconds": 1000 }
+                }
+              }
+            }
+          ],
+          "pagingInfo": { "offset": 0, "limit": 50 },
+          "totalCount": 128
+        }
+      }
+    }
+  }
+}

@@ -54,6 +54,10 @@ pub trait Host {
     /// Opens `url` in the user's browser and waits for the loopback callback;
     /// the parsed query parameters come back as strings.
     fn oauth_loopback(&mut self, url: &str) -> Result<BTreeMap<String, String>, String>;
+    /// Opens the manifest's sign-in page in the host's small window and
+    /// returns the cookies it set (name to value). The host refuses without
+    /// the `web_login` capability and only returns the manifest's names.
+    fn web_login(&mut self) -> Result<BTreeMap<String, String>, String>;
     fn log(&mut self, message: &str);
 }
 

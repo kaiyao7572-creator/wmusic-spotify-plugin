@@ -1,0 +1,55 @@
+{
+  "data": {
+    "me": {
+      "libraryV3": {
+        "items": [
+          {
+            "item": {
+              "__typename": "PlaylistResponseWrapper",
+              "data": {
+                "__typename": "Playlist",
+                "uri": "spotify:playlist:5v5ETK9WFXAnGkJ1Xtq3ZD",
+                "name": "Late night"
+              }
+            }
+          },
+          {
+            "item": {
+              "__typename": "LibraryPseudoPlaylistResponseWrapper",
+              "data": {
+                "__typename": "PseudoPlaylist",
+                "uri": "spotify:collection:tracks",
+                "name": "Liked Songs"
+              }
+            }
+          },
+          {
+            "item": {
+              "__typename": "PlaylistResponseWrapper",
+              "data": {
+                "__typename": "Playlist",
+                "uri": "spotify:playlist:3cEYpjA9oz9GiPac4AsH4n",
+                "name": " Focus "
+              }
+            }
+          },
+          {
+            "item": {
+              "__typename": "LibraryFolderResponseWrapper",
+              "data": {
+                "__typename": "Folder",
+                "uri": "spotify:folder:abc",
+                "name": "Folder"
+              }
+            }
+          },
+          {
+            "item": null
+          }
+        ],
+        "totalCount": 120,
+        "pagingInfo": { "offset": 0, "limit": 50 }
+      }
+    }
+  }
+}

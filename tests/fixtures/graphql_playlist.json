@@ -1,0 +1,42 @@
+{
+  "data": {
+    "playlistV2": {
+      "__typename": "Playlist",
+      "name": "Today's Top Hits",
+      "content": {
+        "__typename": "PlaylistItemsPage",
+        "totalCount": 50,
+        "pagingInfo": { "limit": 2, "offset": 0 },
+        "items": [
+          {
+            "itemV2": {
+              "__typename": "TrackResponseWrapper",
+              "data": {
+                "__typename": "Track",
+                "name": "VOGUE (feat. Tame Impala & FKA Twigs)",
+                "uri": "spotify:track:0KZi2EIPlUGzm75Mcp9MGo",
+                "trackDuration": { "totalMilliseconds": 187906 },
+                "mediaType": "AUDIO",
+                "artists": {
+                  "items": [
+                    {
+                      "profile": { "name": "Don Toliver" },
+                      "uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs"
+                    }
+                  ]
+                },
+                "albumOfTrack": { "name": "NITROUS" }
+              }
+            }
+          },
+          {
+            "itemV2": {
+              "data": { "__typename": "Episode", "name": "An episode" }
+            }
+          },
+          { "itemV2": null }
+        ]
+      }
+    }
+  }
+}

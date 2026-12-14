@@ -24,8 +24,19 @@ MAX_ASSET = 8 * 1024 * 1024
 PLUGIN_ID = "spotify-import"
 ABILITIES = {"library"}  # the host job in flight adds this variant
 ABILITIES_TODAY = {"metadata", "audio", "lyrics", "scrobble"}
-DOMAINS = ["accounts.spotify.com", "api.spotify.com"]
+DOMAINS = [
+    "accounts.spotify.com",
+    "api.spotify.com",
+    "api-partner.spotify.com",
+    "open.spotify.com",
+]
 PORT = 43821
+# The host's `web_login` door: one cookie from the normal Spotify login.
+WEB_LOGIN_URL = (
+    "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
+)
+WEB_LOGIN_COOKIES = ["sp_dc"]
+WEB_LOGIN_DOMAIN = "spotify.com"
 EXPORTS = [
     "library_setup",
     "library_configure",
@@ -131,6 +142,7 @@ DOORS = {
     "storage_remove": (1, True),
     "random_bytes": (1, True),
     "oauth_loopback": (1, True),
+    "web_login": (1, True),
     "log": (1, False),
 }
 
@@ -196,7 +208,8 @@ def main(path):
         "manifest "
         f"id={manifest.get('id')} version={manifest.get('version')} "
         f"api={manifest.get('api_version')} abilities={manifest.get('abilities')} "
-        f"domains={manifest.get('capabilities', {}).get('http_domains')}"
+        f"domains={manifest.get('capabilities', {}).get('http_domains')} "
+        f"web_login={manifest.get('capabilities', {}).get('web_login')}"
     )
 
     if manifest.get("id") != PLUGIN_ID:
@@ -235,6 +248,19 @@ def main(path):
         fail(f"oauth_loopback.port must be {PORT}, got {loopback.get('port')!r}")
     if isinstance(loopback.get("port"), int) and loopback["port"] < 1024:
         fail("oauth_loopback.port must not be privileged (host minimum 1024)")
+
+    login = caps.get("web_login") or {}
+    if login.get("url") != WEB_LOGIN_URL:
+        fail(f"web_login.url must be {WEB_LOGIN_URL!r}, got {login.get('url')!r}")
+    if login.get("cookies") != WEB_LOGIN_COOKIES:
+        fail(
+            "web_login.cookies must be "
+            f"{WEB_LOGIN_COOKIES}, got {login.get('cookies')!r}"
+        )
+    if login.get("domain") != WEB_LOGIN_DOMAIN:
+        fail(
+            f"web_login.domain must be {WEB_LOGIN_DOMAIN!r}, got {login.get('domain')!r}"
+        )
 
     wasm = contents["plugin.wasm"]
     try:
