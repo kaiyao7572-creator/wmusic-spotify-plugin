@@ -203,3 +203,44 @@ fn the_anonymous_token_scanner_is_strict() {
     assert_eq!(anonymous_token("no token here"), None);
     assert_eq!(anonymous_token(r#""accessToken":"""#), None);
 }
+
+/// The signed-in path, live: `WM_SP_DC` (read from the environment only,
+/// never printed) -> `webtoken::mint` -> `fetchLibraryTracks` + `libraryV3`.
+/// Prints outcomes and counts only, never the cookie or the token.
+///
+/// ```sh
+/// WM_SP_DC=... cargo test --test live_web live_signed_in -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn live_signed_in_mint_and_library() {
+    let Ok(sp_dc) = std::env::var("WM_SP_DC") else {
+        println!("WM_SP_DC not set: skipped");
+        return;
+    };
+    let mut host = LiveHost::default();
+    let token = match webtoken::mint(&mut host, sp_dc.trim()) {
+        Ok(webtoken::Mint::Token { access, user, .. }) => {
+            println!("mint: TOKEN ok ({} chars), user present: {}", access.len(), user.is_some());
+            access
+        }
+        Ok(webtoken::Mint::Broken(why)) => panic!("mint: BROKEN: {why}"),
+        Ok(webtoken::Mint::Later(why)) => panic!("mint: LATER: {why}"),
+        Err(e) => panic!("mint: host error: {e}"),
+    };
+    match graphql::query(&mut host, &token, "fetchLibraryTracks", webtoken::WEB_API.liked,
+        json!({ "offset": 0, "limit": 1 })) {
+        Ok(r) => println!("liked: ok, total = {:?}", graphql::liked_total(&r.json)),
+        Err(e) => println!("liked: ERROR {e:?}"),
+    }
+    match graphql::query(&mut host, &token, "libraryV3", webtoken::WEB_API.library, json!({
+        "offset": 0, "limit": 50, "filters": [], "order": null, "textFilter": null,
+        "features": [], "flatten": false, "includeFoldersWhenFlattening": true,
+    })) {
+        Ok(r) => {
+            let (lists, more) = graphql::playlists(&r.json);
+            println!("library: ok, {} playlists on page 1, more: {more}", lists.len());
+        }
+        Err(e) => println!("library: ERROR {e:?}"),
+    }
+}

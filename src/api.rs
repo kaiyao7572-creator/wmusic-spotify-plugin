@@ -258,12 +258,10 @@ impl<H: Host> Client<H> {
     /// Client-ID card exists only for listeners who saved one in an older
     /// version, and keeps its old shape for them.
     pub fn setup(&mut self) -> Result<Value> {
-        if self.client_id()?.is_some() {
-            let help = if self.quick_broken()? {
-                format!("{BROKEN_PREFIX}\n{SETUP_HELP}")
-            } else {
-                SETUP_HELP.to_string()
-            };
+        // Quick sign-in always comes first (1.3.1): a Client ID saved in an
+        // older version only shows its card once quick sign-in has broken.
+        if self.client_id()?.is_some() && self.quick_broken()? {
+            let help = format!("{BROKEN_PREFIX}\n{SETUP_HELP}");
             return self.client_setup(&help);
         }
         Ok(json!({
@@ -336,11 +334,18 @@ impl<H: Host> Client<H> {
         // A saved Client ID means this listener set up the official path in an
         // older version; keep that route for them. Everyone else always tries
         // quick sign-in again: `quick_broken` is a hint, never a lock.
-        if self.client_id()?.is_some() {
-            return self.login_official();
-        }
+        // Quick sign-in first, always (1.3.1: a Client ID saved in an older
+        // version used to skip it, and that path left listeners signed out).
+        // The saved Client ID is only the fallback when quick mode is down.
         self.clear_quick_broken();
-        self.login_quick()
+        match self.login_quick() {
+            Err(error) if error == QUICK_DOWN && self.client_id()?.is_some() => {
+                self.host
+                    .log("spotify-import: quick sign-in is down, trying the saved Client ID");
+                self.login_official()
+            }
+            other => other,
+        }
     }
 
     /// Sign in the way the web player does: one window, one cookie, one token.
@@ -1047,7 +1052,7 @@ mod tests {
         let mut client = Client::new(host);
 
         assert_eq!(
-            client.login().unwrap(),
+            client.login_official().unwrap(),
             json!({ "ok": true, "user": "Kai" })
         );
 
@@ -1117,7 +1122,7 @@ mod tests {
         host.query.insert("state".into(), "not-the-state".into());
         with_client(&mut host);
         let mut client = Client::new(host);
-        let error = client.login().unwrap_err();
+        let error = client.login_official().unwrap_err();
         assert!(error.contains("state mismatch"), "{error}");
         assert!(client.host.requests.is_empty(), "no code was exchanged");
         assert!(!client.host.storage.contains_key(SESSION_KEY));
@@ -1134,7 +1139,7 @@ mod tests {
         host.query.insert("state".into(), state);
         with_client(&mut host);
         let mut client = Client::new(host);
-        let error = client.login().unwrap_err();
+        let error = client.login_official().unwrap_err();
         assert!(error.contains("access_denied"), "{error}");
         assert!(client.host.requests.is_empty());
     }
@@ -1155,7 +1160,7 @@ mod tests {
         host.query.insert("state".into(), state);
         with_client(&mut host);
         let mut client = Client::new(host);
-        let error = client.login().unwrap_err();
+        let error = client.login_official().unwrap_err();
         assert!(error.contains("invalid_grant"), "{error}");
         assert!(error.contains("bad code"), "{error}");
         assert!(!client.host.storage.contains_key(SESSION_KEY));
@@ -1491,9 +1496,10 @@ mod tests {
             }])
         );
 
-        // Without the hint, the same saved-ID card is the plain one.
+        // Without the hint, quick sign-in comes first: no card at all.
         client.clear_quick_broken();
-        assert_eq!(client.setup().unwrap()["help"], SETUP_HELP);
+        assert_eq!(client.setup().unwrap()["title"], QUICK_TITLE);
+        assert_eq!(client.setup().unwrap()["ready"], json!(true));
 
         assert!(
             client.host.requests.is_empty(),
@@ -1747,26 +1753,55 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_client_id_still_signs_in_the_official_way() {
+    fn a_saved_client_id_never_skips_quick_sign_in() {
+        // 1.3.1: a listener who saved a Client ID in an older version still
+        // gets the normal sign-in window first, and no setup card.
         let mut host = FakeHost::default();
-        with_client(&mut host);
+        host.storage.insert(CLIENT_ID_KEY.to_string(), CLIENT.to_string());
         let mut client = Client::new(host);
-        assert_eq!(client.setup().unwrap()["title"], SETUP_TITLE);
+        assert_eq!(client.setup().unwrap()["title"], QUICK_TITLE);
+        let error = client.login().unwrap_err();
+        assert!(error.contains("could not open the sign-in window"), "{error}");
+        assert!(client.host.loopback_urls.is_empty(), "the developer path was not used");
+    }
 
-        // login uses the loopback door; it never opens the web sign-in window.
+    #[test]
+    fn a_saved_client_id_is_the_fallback_when_quick_sign_in_is_down() {
+        let mut host = FakeHost {
+            replies: [
+                reply(200, r#"{"serverTime":1797206734}"#),
+                reply(400, r#"{"totpVerExpired":"error"}"#),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        host.cookies.insert("sp_dc".into(), "COOKIE".into());
+        host.storage.insert(CLIENT_ID_KEY.to_string(), CLIENT.to_string());
+        let mut client = Client::new(host);
         client.host.random = ["ab".repeat(32), "cd".repeat(16)].into();
         let error = client.login().unwrap_err();
         assert!(error.contains("state mismatch"), "{error}");
-        assert_eq!(client.host.loopback_urls.len(), 1);
-        assert!(
-            client
-                .host
-                .logs
-                .iter()
-                .all(|line| !line.contains("web_login")),
-            "logs: {:?}",
-            client.host.logs
-        );
+        assert_eq!(client.host.loopback_urls.len(), 1, "fell back to the saved Client ID");
+    }
+
+    #[test]
+    fn quick_sign_in_succeeds_even_with_a_saved_client_id() {
+        let mut host = FakeHost {
+            replies: [
+                reply(200, r#"{"serverTime":1797206734}"#),
+                reply(200, r#"{"accessToken":"BQ-token","accessTokenExpirationTimestampMs":1900000000000,"isAnonymous":false}"#),
+                reply(200, r#"{"data":{"me":{"library":{"tracks":{"totalCount":239}}}}}"#),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        host.cookies.insert("sp_dc".into(), "COOKIE".into());
+        host.storage.insert(CLIENT_ID_KEY.to_string(), CLIENT.to_string());
+        let mut client = Client::new(host);
+        let ok = client.login().unwrap();
+        assert_eq!(ok["user"], json!("Spotify user"));
+        assert!(client.host.loopback_urls.is_empty());
+        assert_eq!(client.logged_in().unwrap()["logged_in"], json!(true));
     }
 
     #[test]

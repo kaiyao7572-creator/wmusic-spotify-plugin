@@ -1,11 +1,13 @@
 {
   "id": "spotify-import",
   "name": "Spotify import",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "api_version": "1.0.0",
   "author": "Kai",
-  "description": "Import your own Spotify playlists and liked songs into wmusic. Quick sign-in with your normal Spotify account (unofficial, may break). Read-only metadata, no secret.",
-  "abilities": ["library"],
+  "description": "Import your own Spotify playlists and liked songs into Ebb. Quick sign-in with your normal Spotify account (unofficial, may break). Read-only metadata, no secret.",
+  "abilities": [
+    "library"
+  ],
   "capabilities": {
     "http_domains": [
       "accounts.spotify.com",
@@ -16,11 +18,16 @@
     "storage": true,
     "tools": [],
     "open_browser": false,
-    "oauth_loopback": { "port": 43821 },
+    "oauth_loopback": {
+      "port": 43821
+    },
     "web_login": {
       "url": "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
-      "cookies": ["sp_dc"],
-      "domain": "spotify.com"
+      "cookies": [
+        "sp_dc"
+      ],
+      "domain": "spotify.com",
+      "hint": "Tip: log in with your Spotify email or phone number (Google/Apple buttons may not work here)."
     }
   }
 }
