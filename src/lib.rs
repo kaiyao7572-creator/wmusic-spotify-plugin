@@ -1,14 +1,14 @@
 //! Spotify import for wmusic: an unbundled, sandboxed Extism plugin.
 //!
-//! Read-only import of your own playlists and liked songs, two ways in:
+//! Read-only import of your own playlists and liked songs.
 //!
-//! * **Quick sign-in** (default, unofficial): the user signs in with their
-//!   normal Spotify account in the host's window, the `sp_dc` cookie is
-//!   exchanged for a web-player token, and the library is read through the web
-//!   player's GraphQL. See `webtoken.rs`; a refusal falls back to the official
-//!   path below.
-//! * **Official**: Authorization Code + PKCE with the user's own developer app
-//!   and `api.spotify.com/v1`, no client secret.
+//! * **Quick sign-in** (the normal experience, unofficial): the user signs in
+//!   with their normal Spotify account in the host's window, the `sp_dc`
+//!   cookie is exchanged for a web-player token, and the library is read
+//!   through the web player's GraphQL. See `webtoken.rs`.
+//! * **Official** (kept for listeners who saved a Client ID before 1.3):
+//!   Authorization Code + PKCE with their own developer app and
+//!   `api.spotify.com/v1`, no client secret. New listeners are never shown it.
 //!
 //! The host gives this module exactly: HTTPS to the declared domains, a small
 //! key/value store, OS randomness, a loopback OAuth door, the `web_login`

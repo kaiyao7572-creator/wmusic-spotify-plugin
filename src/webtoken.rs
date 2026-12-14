@@ -19,10 +19,11 @@
 //!   GraphQL and the persisted-query hashes below.
 //!
 //! [`WEB_API`] is the one structure to edit when Spotify rotates any of it.
-//! A refusal is reported as [`Mint::Broken`]; the client then stores
-//! `quick_broken` and shows the official Client-ID card, so a rotation is an
-//! inconvenience rather than a dead end. Nothing here is a user secret: the
-//! TOTP key is public in every web player bundle.
+//! A refusal is reported as [`Mint::Broken`]; the client stores `quick_broken`
+//! as a hint and returns one plain "try again later" line, and the next
+//! sign-in retries the flow. A rotation is an inconvenience, never a lock.
+//! Nothing here is a user secret: the TOTP key is public in every web player
+//! bundle.
 
 use crate::host::{Host, HttpRequest, Method};
 use serde_json::Value;

@@ -1,10 +1,10 @@
 {
   "id": "spotify-import",
   "name": "Spotify import",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "api_version": "1.0.0",
   "author": "Kai",
-  "description": "Import your own Spotify playlists and liked songs into wmusic. Quick sign-in with your normal account (unofficial), or your own free developer app. Read-only metadata, no secret.",
+  "description": "Import your own Spotify playlists and liked songs into wmusic. Quick sign-in with your normal Spotify account (unofficial, may break). Read-only metadata, no secret.",
   "abilities": ["library"],
   "capabilities": {
     "http_domains": [
