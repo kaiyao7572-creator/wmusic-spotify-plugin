@@ -10,6 +10,10 @@ export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 # rust-toolchain.toml; pin the stable host toolchain (it has wasm32).
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable-aarch64-apple-darwin}"
 
+# Panic messages carry source paths: keep this computer's user name out of a
+# public file.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
+
 cargo build --release --target wasm32-unknown-unknown
 
 rm -rf dist

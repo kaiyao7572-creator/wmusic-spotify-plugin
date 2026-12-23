@@ -1,6 +1,6 @@
 [package]
 name = "spotify-import"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2021"
 description = "Import Spotify playlists and liked songs into wmusic (sandboxed WASM library plugin)"
 license = "MIT"

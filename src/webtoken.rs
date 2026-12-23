@@ -78,6 +78,8 @@ pub enum Mint {
         expires_at: Option<i64>,
         user: Option<String>,
     },
+    /// The cookie is no sign-in any more (too old, or signed out elsewhere).
+    SignedOut,
     /// Spotify refused in a way that means the flow changed: fall back.
     Broken(String),
     /// Rate limit, server error or no clock: try again later.
@@ -123,6 +125,10 @@ pub fn mint<H: Host>(host: &mut H, sp_dc: &str) -> Result<Mint, String> {
             WEB_API.totp_version
         )));
     }
+    // A cookie that Spotify does not know (seen live on 2026-12-22).
+    if response.status == 401 {
+        return Ok(Mint::SignedOut);
+    }
     if !(200..=299).contains(&response.status) {
         let detail = format!("HTTP {}", response.status);
         return Ok(if response.status == 429 || response.status >= 500 {
@@ -140,9 +146,7 @@ pub fn mint<H: Host>(host: &mut H, sp_dc: &str) -> Result<Mint, String> {
         return Ok(Mint::Broken("the token reply carried no token".into()));
     }
     if json.get("isAnonymous").and_then(Value::as_bool) == Some(true) {
-        return Ok(Mint::Broken(
-            "Spotify ignored the sign-in cookie and made an anonymous token".into(),
-        ));
+        return Ok(Mint::SignedOut);
     }
     let expires_at = json
         .get("accessTokenExpirationTimestampMs")
@@ -496,10 +500,12 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        assert!(matches!(
-            mint(&mut host, "COOKIE").unwrap(),
-            Mint::Broken(why) if why.contains("anonymous")
-        ));
+        assert_eq!(mint(&mut host, "COOKIE").unwrap(), Mint::SignedOut);
+        let mut host = FakeHost {
+            replies: [reply(200, r#"{"serverTime":1797206734}"#), reply(401, "{}")].into(),
+            ..Default::default()
+        };
+        assert_eq!(mint(&mut host, "COOKIE").unwrap(), Mint::SignedOut);
     }
 
     #[test]

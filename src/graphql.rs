@@ -129,6 +129,16 @@ pub fn liked_entries(reply: &Value) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
+/// Everything on one liked or playlist page, with the podcasts, local files
+/// and removed songs that never become an [`Entry`].
+pub fn item_count(reply: &Value) -> usize {
+    reply
+        .pointer("/data/me/library/tracks/items")
+        .or_else(|| reply.pointer("/data/playlistV2/content/items"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
 /// `data.playlistV2.content.totalCount`.
 pub fn playlist_total(reply: &Value) -> u64 {
     reply

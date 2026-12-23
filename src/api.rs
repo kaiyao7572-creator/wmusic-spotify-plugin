@@ -39,6 +39,8 @@ const TRACK_FIELDS: &str =
     "items(track(name,duration_ms,album(name),artists(name),is_local,type)),next,total";
 /// A guard against a `next` loop, not a real limit (40 x 50 = 2000 playlists).
 const MAX_PLAYLIST_PAGES: usize = 40;
+/// How many pages with no song in them one host call walks over.
+const MAX_SONGLESS_PAGES: usize = 5;
 
 pub const NEEDS_CLIENT_ID: &str = "needs_client_id: create a free app at developer.spotify.com, add redirect URI http://127.0.0.1:43821/callback, then paste its Client ID";
 
@@ -61,12 +63,21 @@ pub const QUICK_HELP: &str = concat!(
 /// reason that is not the listener's. It deliberately says nothing about
 /// developer apps: there is nothing for a normal listener to set up.
 pub const QUICK_DOWN: &str = "Spotify sign-in isn't working right now (Spotify changed something). Try again later; a plugin update will fix it.";
+/// Spotify answered, and not with this playlist (deleted, or not shared).
+const LIST_REFUSED: &str = "Spotify did not give this playlist.";
 /// Only shown on the card for a listener who already saved a Client ID: the
 /// last quick attempt's reason, on top of that card.
 pub const BROKEN_PREFIX: &str = "Quick sign-in isn't working right now (Spotify changed something). You can still connect with your own free developer app:";
 
 pub type ApiError = String;
 pub type Result<T> = std::result::Result<T, ApiError>;
+
+/// One page of a list in quick mode.
+struct TracksPage {
+    entries: Vec<parse::Entry>,
+    /// Where the next page starts, when there is one.
+    next: Option<u64>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -374,6 +385,11 @@ impl<H: Host> Client<H> {
                 expires_at,
                 user,
             },
+            // A cookie from a minute ago that is no sign-in: the flow changed.
+            webtoken::Mint::SignedOut => {
+                self.set_quick_broken("Spotify did not accept a new sign-in");
+                return Err(QUICK_DOWN.to_string());
+            }
             webtoken::Mint::Broken(why) => {
                 self.set_quick_broken(&why);
                 return Err(QUICK_DOWN.to_string());
@@ -458,10 +474,14 @@ impl<H: Host> Client<H> {
     }
 
     pub fn lists(&mut self) -> Result<Value> {
-        if let Some(session) = self.quick()? {
-            return self.lists_quick(session);
+        let Some(session) = self.quick()? else {
+            return self.lists_official();
+        };
+        let lists = self.lists_quick(session);
+        if lists.as_ref().is_err_and(|error| error == QUICK_DOWN) {
+            self.set_quick_broken("the library query was refused");
         }
-        self.lists_official()
+        lists
     }
 
     fn lists_official(&mut self) -> Result<Value> {
@@ -492,10 +512,14 @@ impl<H: Host> Client<H> {
     }
 
     pub fn tracks(&mut self, list_id: &str, cursor: Option<&str>) -> Result<Value> {
-        if let Some(session) = self.quick()? {
-            return self.tracks_quick(session, list_id, cursor);
-        }
-        self.tracks_official(list_id, cursor)
+        let Some(session) = self.quick()? else {
+            return self.tracks_official(list_id, cursor);
+        };
+        // One refused playlist says nothing about the sign-in: the host skips
+        // it and asks for the next one.
+        self.tracks_quick(session, list_id, cursor).map_err(|error| {
+            if error == QUICK_DOWN { LIST_REFUSED.to_string() } else { error }
+        })
     }
 
     fn tracks_official(&mut self, list_id: &str, cursor: Option<&str>) -> Result<Value> {
@@ -561,7 +585,8 @@ impl<H: Host> Client<H> {
                     "order": Value::Null,
                     "textFilter": Value::Null,
                     "features": [],
-                    "flatten": false,
+                    // Playlists inside folders too, not only the top level.
+                    "flatten": true,
                     "includeFoldersWhenFlattening": true,
                 }),
             )?;
@@ -595,15 +620,37 @@ impl<H: Host> Client<H> {
             Some(cursor) if !cursor.is_empty() => parse_offset(cursor)?,
             _ => 0,
         };
-        let (entries, total, limit) = if list_id == "liked" {
+        let mut page = self.tracks_page(&mut session, list_id, offset)?;
+        // A page can hold only podcasts and removed songs. The host reads an
+        // empty page as the end, so go on to the next one with songs.
+        for _ in 0..MAX_SONGLESS_PAGES {
+            let (true, Some(next)) = (page.entries.is_empty(), page.next) else {
+                break;
+            };
+            page = self.tracks_page(&mut session, list_id, next)?;
+        }
+        let entries: Vec<Value> = page.entries.iter().map(parse::Entry::to_json).collect();
+        let next = page.next.map(|offset| offset.to_string());
+        Ok(json!({ "entries": entries, "next": next }))
+    }
+
+    /// The songs of one list from `offset` on, one query's worth.
+    fn tracks_page(
+        &mut self,
+        session: &mut WebSession,
+        list_id: &str,
+        offset: u64,
+    ) -> Result<TracksPage> {
+        let (entries, items, total, limit) = if list_id == "liked" {
             let reply = self.web_query(
-                &mut session,
+                session,
                 "fetchLibraryTracks",
                 webtoken::WEB_API.liked,
                 json!({ "offset": offset, "limit": 50 }),
             )?;
             (
                 graphql::liked_entries(&reply.json),
+                graphql::item_count(&reply.json),
                 graphql::liked_total(&reply.json),
                 50,
             )
@@ -612,7 +659,7 @@ impl<H: Host> Client<H> {
                 return Err("invalid_playlist_id".into());
             }
             let reply = self.web_query(
-                &mut session,
+                session,
                 "fetchPlaylist",
                 webtoken::WEB_API.playlist,
                 json!({
@@ -624,19 +671,15 @@ impl<H: Host> Client<H> {
             )?;
             (
                 graphql::playlist_entries(&reply.json),
+                graphql::item_count(&reply.json),
                 graphql::playlist_total(&reply.json),
                 100,
             )
         };
-        // A page that came back empty ends the walk, so a wrong total cannot
-        // spin the host for a hundred pages.
-        let next = if !entries.is_empty() && offset.saturating_add(limit) < total {
-            Some((offset + limit).to_string())
-        } else {
-            None
-        };
-        let entries: Vec<Value> = entries.iter().map(parse::Entry::to_json).collect();
-        Ok(json!({ "entries": entries, "next": next }))
+        // A page with no items at all ends the walk, so a wrong total cannot
+        // spin the host for hundreds of pages.
+        let end = offset.saturating_add(limit);
+        Ok(TracksPage { entries, next: (items > 0 && end < total).then_some(end) })
     }
 
     /// One quick-mode query with the two refresh rules the brief asks for: a
@@ -702,6 +745,11 @@ impl<H: Host> Client<H> {
                 self.save_web_session(&fresh)?;
                 Ok(fresh)
             }
+            webtoken::Mint::SignedOut => {
+                self.clear_web_session();
+                let _ = self.host.storage_remove(SP_DC_KEY);
+                Err("login_required: sign in to Spotify again".to_string())
+            }
             webtoken::Mint::Broken(why) => {
                 self.set_quick_broken(&why);
                 Err(QUICK_DOWN.to_string())
@@ -716,7 +764,7 @@ impl<H: Host> Client<H> {
         match error {
             graphql::Error::Auth(why) => format!("login_required: {why}"),
             graphql::Error::Changed(why) => {
-                self.set_quick_broken(&why);
+                self.host.log(&format!("spotify-import: query refused: {why}"));
                 QUICK_DOWN.to_string()
             }
             graphql::Error::Later(why) => why,
@@ -891,7 +939,7 @@ fn friendly_web_login(error: &str) -> String {
     } else if lower.contains("timeout") {
         "login timed out: the sign-in window was open too long, try again".to_string()
     } else if lower.contains("unavailable") {
-        "login unavailable: wmusic could not open the sign-in window".to_string()
+        "login unavailable: Ebb could not open the sign-in window".to_string()
     } else {
         error.to_string()
     }
@@ -1913,6 +1961,10 @@ mod tests {
         let mut client = Client::new(host);
 
         let lists = client.lists().unwrap()["lists"].clone();
+        assert!(
+            client.host.requests[1].body.as_deref().unwrap().contains("\"flatten\":true"),
+            "playlists inside folders are listed too"
+        );
         assert_eq!(lists[0]["id"], "liked");
         assert_eq!(lists[0]["count"], 128);
         assert_eq!(lists[1]["id"], "5v5ETK9WFXAnGkJ1Xtq3ZD");
@@ -1975,6 +2027,54 @@ mod tests {
         assert!(error.contains("invalid_cursor"), "{error}");
         let error = client.tracks("../me", None).unwrap_err();
         assert_eq!(error, "invalid_playlist_id");
+    }
+
+    /// A client that signed in some time ago, with these replies to come.
+    fn signed_in(replies: Vec<HttpResponse>) -> Client<FakeHost> {
+        let mut host = quick_host(replies);
+        host.storage.insert(
+            WEB_SESSION_KEY.into(),
+            web_session("BQWEB", Some(1_900_000_000)),
+        );
+        host.storage.insert(SP_DC_KEY.into(), "COOKIE".into());
+        Client::new(host)
+    }
+
+    #[test]
+    fn a_page_of_podcasts_does_not_end_a_playlist() {
+        let podcasts = r#"{"data":{"playlistV2":{"content":{"totalCount":150,"items":[{"itemV2":{"data":{"__typename":"Episode"}}}]}}}}"#;
+        let mut client = signed_in(vec![
+            reply(200, podcasts),
+            reply(200, include_str!("../tests/fixtures/graphql_playlist.json")),
+        ]);
+        let page = client.tracks("5v5ETK9WFXAnGkJ1Xtq3ZD", None).unwrap();
+        assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+        assert!(client.host.requests[1].body.as_deref().unwrap().contains("\"offset\":100"));
+    }
+
+    #[test]
+    fn one_refused_playlist_leaves_the_sign_in_alone() {
+        let mut client = signed_in(vec![
+            reply(404, "{}"),
+            reply(200, include_str!("../tests/fixtures/graphql_playlist.json")),
+        ]);
+        let error = client.tracks("5v5ETK9WFXAnGkJ1Xtq3ZD", None).unwrap_err();
+        assert_eq!(error, LIST_REFUSED);
+        assert!(client.tracks("5v5ETK9WFXAnGkJ1Xtq3ZD", None).is_ok(), "the next one still works");
+    }
+
+    #[test]
+    fn a_cookie_that_is_too_old_asks_for_a_new_sign_in() {
+        let mut client = signed_in(vec![
+            reply(401, "{}"),
+            reply(200, r#"{"serverTime":1797206734}"#),
+            reply(200, r#"{"accessToken":"BQ","isAnonymous":true}"#),
+        ]);
+        let error = client.lists().unwrap_err();
+        assert!(error.starts_with("login_required"), "{error}");
+        assert_eq!(client.logged_in().unwrap()["logged_in"], json!(false));
+        assert!(!client.host.storage.contains_key(SP_DC_KEY));
+        assert!(!client.host.storage.contains_key(QUICK_BROKEN_KEY));
     }
 
     #[test]

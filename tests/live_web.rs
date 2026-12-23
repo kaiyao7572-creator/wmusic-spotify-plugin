@@ -224,6 +224,7 @@ fn live_signed_in_mint_and_library() {
             println!("mint: TOKEN ok ({} chars), user present: {}", access.len(), user.is_some());
             access
         }
+        Ok(webtoken::Mint::SignedOut) => panic!("mint: the cookie is no sign-in any more"),
         Ok(webtoken::Mint::Broken(why)) => panic!("mint: BROKEN: {why}"),
         Ok(webtoken::Mint::Later(why)) => panic!("mint: LATER: {why}"),
         Err(e) => panic!("mint: host error: {e}"),
@@ -235,7 +236,7 @@ fn live_signed_in_mint_and_library() {
     }
     match graphql::query(&mut host, &token, "libraryV3", webtoken::WEB_API.library, json!({
         "offset": 0, "limit": 50, "filters": [], "order": null, "textFilter": null,
-        "features": [], "flatten": false, "includeFoldersWhenFlattening": true,
+        "features": [], "flatten": true, "includeFoldersWhenFlattening": true,
     })) {
         Ok(r) => {
             let (lists, more) = graphql::playlists(&r.json);
